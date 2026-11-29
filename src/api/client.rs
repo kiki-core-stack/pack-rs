@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{
     Context,
-    Result,
     ensure,
 };
 use reqwest::{
@@ -45,7 +44,7 @@ pub struct ApiClient {
 impl ApiClient {
     /// Creates a client for an API origin (e.g. `http://127.0.0.1:8080`); request paths are absolute, such as
     /// `/api/services/...`.
-    pub fn new(base_url: &str) -> Result<Self> {
+    pub fn new(base_url: &str) -> anyhow::Result<Self> {
         Self::with_default_headers(base_url, HeaderMap::new())
     }
 
@@ -55,7 +54,7 @@ impl ApiClient {
         method: Method,
         path: &str,
         data: Option<&D>,
-    ) -> Result<T> {
+    ) -> anyhow::Result<T> {
         let mut request = self.build_request(method, path)?;
         if let Some(data) = data {
             request = request.json(data);
@@ -65,21 +64,21 @@ impl ApiClient {
     }
 
     // Public methods
-    pub fn build_request(&self, method: Method, path: &str) -> Result<RequestBuilder> {
+    pub fn build_request(&self, method: Method, path: &str) -> anyhow::Result<RequestBuilder> {
         let url = self.base_url.join(path)?;
 
         Ok(self.client.request(method, url))
     }
 
-    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         self.request(self.build_request(Method::GET, path)?).await
     }
 
-    pub async fn patch<D: Serialize, T: DeserializeOwned>(&self, path: &str, data: Option<&D>) -> Result<T> {
+    pub async fn patch<D: Serialize, T: DeserializeOwned>(&self, path: &str, data: Option<&D>) -> anyhow::Result<T> {
         self.request_json(Method::PATCH, path, data).await
     }
 
-    pub async fn post<D: Serialize, T: DeserializeOwned>(&self, path: &str, data: Option<&D>) -> Result<T> {
+    pub async fn post<D: Serialize, T: DeserializeOwned>(&self, path: &str, data: Option<&D>) -> anyhow::Result<T> {
         self.request_json(Method::POST, path, data).await
     }
 
@@ -87,12 +86,12 @@ impl ApiClient {
     ///
     /// A failed envelope, or a non-success HTTP status whose body is not an envelope, returns an
     /// [`ApiResponseError`] that callers can reach with `anyhow::Error::downcast_ref`.
-    pub async fn request<T: DeserializeOwned>(&self, request_builder: RequestBuilder) -> Result<T> {
+    pub async fn request<T: DeserializeOwned>(&self, request_builder: RequestBuilder) -> anyhow::Result<T> {
         self.request_with_max_response_body_bytes(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)
             .await
     }
 
-    pub async fn request_raw(&self, request_builder: RequestBuilder) -> Result<RawApiResponse> {
+    pub async fn request_raw(&self, request_builder: RequestBuilder) -> anyhow::Result<RawApiResponse> {
         self.request_raw_with_max_response_body_bytes(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)
             .await
     }
@@ -101,7 +100,7 @@ impl ApiClient {
         &self,
         request_builder: RequestBuilder,
         max_response_body_bytes: usize,
-    ) -> Result<RawApiResponse> {
+    ) -> anyhow::Result<RawApiResponse> {
         let request = request_builder.build().context("failed to build API request")?;
         let method = request.method().clone();
         let url = request.url().clone();
@@ -122,7 +121,7 @@ impl ApiClient {
         &self,
         request_builder: RequestBuilder,
         max_response_body_bytes: usize,
-    ) -> Result<T> {
+    ) -> anyhow::Result<T> {
         let response = self
             .request_raw_with_max_response_body_bytes(request_builder, max_response_body_bytes)
             .await?;
@@ -146,7 +145,7 @@ impl ApiClient {
             .context("failed to decode API response data")
     }
 
-    pub fn with_default_headers(base_url: &str, default_headers: HeaderMap) -> Result<Self> {
+    pub fn with_default_headers(base_url: &str, default_headers: HeaderMap) -> anyhow::Result<Self> {
         let base_url = Url::parse(base_url).context("invalid API base URL")?;
         ensure!(
             matches!(base_url.scheme(), "http" | "https"),
@@ -258,7 +257,7 @@ pub struct RawApiResponse {
 impl RawApiResponse {
     /// Returns the response when its HTTP status is a success; otherwise an [`ApiResponseError`] read from the
     /// body's envelope (only `status` is set when the body is not one).
-    pub fn error_for_status(self) -> Result<Self> {
+    pub fn error_for_status(self) -> anyhow::Result<Self> {
         if self.status.is_success() {
             return Ok(self);
         }
@@ -274,7 +273,7 @@ async fn read_response_body(
     method: &Method,
     url: &Url,
     max_response_body_bytes: usize,
-) -> Result<Vec<u8>> {
+) -> anyhow::Result<Vec<u8>> {
     let initial_capacity = match response.content_length() {
         Some(content_length) => {
             ensure!(
