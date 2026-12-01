@@ -360,6 +360,10 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 # Profiles are effective here because this is the package root.
 # For workspaces, define profiles only at the workspace root.
 
+[profile.bench]
+debug = "line-tables-only"
+strip = "none"
+
 # [profile.dev]
 # opt-level = 0
 # debug = true
@@ -393,10 +397,6 @@ strip = "symbols"
 
 # [profile.test]
 # opt-level = 0
-# debug = true
-
-# [profile.bench]
-# inherits = "release"
 # debug = true
 
 # =============================================================================
