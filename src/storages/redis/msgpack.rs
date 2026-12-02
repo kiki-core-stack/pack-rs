@@ -51,6 +51,7 @@ mod tests {
                 command.args_iter().collect::<Vec<_>>(),
                 [Arg::Simple(b"GET".as_slice()), Arg::Simple(KEY.as_bytes())]
             );
+
             Box::pin(std::future::ready(Ok(self.0.clone())))
         }
 
@@ -81,6 +82,7 @@ mod tests {
         let error = RedisMsgpackStorage::get_item::<u16>(&mut Reply(Value::BulkString(vec![0xcd, 0x01])), KEY)
             .await
             .unwrap_err();
+
         assert_eq!(error.to_string(), "failed to decode redis msgpack value");
         assert!(matches!(
             error.downcast_ref::<rmp_serde::decode::Error>(),

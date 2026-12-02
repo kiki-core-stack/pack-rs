@@ -297,7 +297,6 @@ mod tests {
             AsyncBufReadExt,
             AsyncReadExt,
             AsyncWriteExt,
-            BufReader,
         },
         net::TcpListener,
     };
@@ -333,11 +332,12 @@ mod tests {
 
         let receive = async {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
+            let mut reader = tokio::io::BufReader::new(stream);
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") {
                 assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
             }
+
             let mut request_line = headers.lines().next().unwrap().split_whitespace();
             assert_eq!(request_line.next(), Some(method.as_str()));
             assert_eq!(request_line.next(), Some("/"));
@@ -348,8 +348,10 @@ mod tests {
                     .find(|(key, _)| key.eq_ignore_ascii_case(name))
                     .map(|(_, value)| value.trim())
             };
+
             let content_type =
                 header("content-type").map(|value| value.split(';').next().unwrap().trim().to_ascii_lowercase());
+
             assert_eq!(content_type.as_deref(), expected_json.map(|_| "application/json"));
             let expected_body = expected_json.unwrap_or_default();
             let length = header("content-length").map_or(0, |value| value.parse::<usize>().unwrap());
@@ -359,6 +361,7 @@ mod tests {
             assert_eq!(body, expected_body);
             reader.into_inner()
         };
+
         let mut stream = tokio::select! {
             stream = receive => stream,
             result = &mut request => panic!("client finished before the test server received a request: {:?}", result.err()),
@@ -417,6 +420,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+
                 assert_eq!(value, 7);
             }
         }
@@ -472,6 +476,7 @@ mod tests {
             error.to_string(),
             "API request failed with HTTP 404 Not Found (notFound): missing [request ID: abc]"
         );
+
         assert!(ApiResponseError::has_error_code(&error, "notFound"));
         assert!(ApiResponseError::is_client_error(&error));
     }
@@ -554,6 +559,7 @@ mod tests {
             let response = get_raw_response(http_response("200 OK", &[], body), Some(body.len()))
                 .await
                 .unwrap();
+
             assert_eq!(response.body, body);
         }
     }
@@ -567,6 +573,7 @@ mod tests {
                 .to_string()
                 .starts_with("failed to read API response body for GET ")
         );
+
         assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_decode());
     }
 }
