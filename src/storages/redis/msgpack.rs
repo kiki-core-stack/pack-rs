@@ -1,6 +1,6 @@
 use anyhow::Context;
 use redis::{
-    AsyncCommands,
+    Cmd,
     aio::ConnectionLike,
 };
 use serde::de::DeserializeOwned;
@@ -16,7 +16,14 @@ impl RedisMsgpackStorage {
         connection: &mut (impl ConnectionLike + Send + Sync),
         key: &str,
     ) -> anyhow::Result<Option<T>> {
-        let raw_value: Option<Vec<u8>> = connection.get(key).await?;
+        const GET: &str = "GET";
+
+        let raw_value: Option<Vec<u8>> = Cmd::with_capacity(2, GET.len() + key.len())
+            .arg(GET)
+            .arg(key)
+            .query_async(connection)
+            .await?;
+
         raw_value
             .map(|raw_value| rmp_serde::from_slice(&raw_value).context("failed to decode redis msgpack value"))
             .transpose()
