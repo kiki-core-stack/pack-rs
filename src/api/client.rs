@@ -17,7 +17,6 @@ use reqwest::{
     Client,
     Method,
     RequestBuilder,
-    Response,
     StatusCode,
     Url,
     header::HeaderMap,
@@ -60,18 +59,62 @@ impl ApiClient {
             request = request.json(data);
         }
 
-        self.request(request).await
+        self.send_request(request, DEFAULT_MAX_RESPONSE_BODY_BYTES)?
+            .await?
+            .into_data()
+    }
+
+    // Keep the request builder out of the future stored for each pending response.
+    fn send_request(
+        &self,
+        request_builder: RequestBuilder,
+        max_response_body_bytes: usize,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<RawApiResponse>>> {
+        let request = request_builder.build().context("failed to build API request")?;
+        let method = request.method().clone();
+        let url: Box<str> = request.url().as_str().into();
+        let pending = self.client.execute(request);
+        Ok(async move {
+            let mut response = pending
+                .await
+                .with_context(|| format!("failed to send API request {method} {url}"))?;
+
+            let content_length = response.content_length().unwrap_or(0);
+            ensure!(
+                content_length <= max_response_body_bytes as u64,
+                "API response Content-Length {content_length} exceeds maximum of {max_response_body_bytes} bytes for {method} {url}"
+            );
+
+            let mut body = Vec::with_capacity(usize::try_from(content_length)?);
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .with_context(|| format!("failed to read API response body for {method} {url}"))?
+            {
+                let remaining_capacity = max_response_body_bytes - body.len();
+                ensure!(
+                    chunk.len() <= remaining_capacity,
+                    "API response body exceeds maximum of {max_response_body_bytes} bytes for {method} {url}"
+                );
+
+                body.extend_from_slice(&chunk);
+            }
+
+            Ok(RawApiResponse {
+                body,
+                headers: mem::take(response.headers_mut()),
+                status: response.status(),
+            })
+        })
     }
 
     // Public methods
     pub fn build_request(&self, method: Method, path: &str) -> anyhow::Result<RequestBuilder> {
-        let url = self.base_url.join(path)?;
-
-        Ok(self.client.request(method, url))
+        Ok(self.client.request(method, self.base_url.join(path)?))
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
-        self.request(self.build_request(Method::GET, path)?).await
+        self.request_json::<(), T>(Method::GET, path, None).await
     }
 
     pub async fn patch<D: Serialize, T: DeserializeOwned>(&self, path: &str, data: Option<&D>) -> anyhow::Result<T> {
@@ -87,12 +130,13 @@ impl ApiClient {
     /// A failed envelope, or a non-success HTTP status whose body is not an envelope, returns an
     /// [`ApiResponseError`] that callers can reach with `anyhow::Error::downcast_ref`.
     pub async fn request<T: DeserializeOwned>(&self, request_builder: RequestBuilder) -> anyhow::Result<T> {
-        self.request_with_max_response_body_bytes(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)
-            .await
+        self.send_request(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)?
+            .await?
+            .into_data()
     }
 
     pub async fn request_raw(&self, request_builder: RequestBuilder) -> anyhow::Result<RawApiResponse> {
-        self.request_raw_with_max_response_body_bytes(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)
+        self.send_request(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)?
             .await
     }
 
@@ -101,20 +145,7 @@ impl ApiClient {
         request_builder: RequestBuilder,
         max_response_body_bytes: usize,
     ) -> anyhow::Result<RawApiResponse> {
-        let request = request_builder.build().context("failed to build API request")?;
-        let method = request.method().clone();
-        let url = request.url().clone();
-        let mut response = self
-            .client
-            .execute(request)
-            .await
-            .with_context(|| format!("failed to send API request {method} {url}"))?;
-
-        let status = response.status();
-        let headers = mem::take(response.headers_mut());
-        let body = read_response_body(response, &method, &url, max_response_body_bytes).await?;
-
-        Ok(RawApiResponse { body, headers, status })
+        self.send_request(request_builder, max_response_body_bytes)?.await
     }
 
     pub async fn request_with_max_response_body_bytes<T: DeserializeOwned>(
@@ -122,27 +153,9 @@ impl ApiClient {
         request_builder: RequestBuilder,
         max_response_body_bytes: usize,
     ) -> anyhow::Result<T> {
-        let response = self
-            .request_raw_with_max_response_body_bytes(request_builder, max_response_body_bytes)
-            .await?;
-
-        // A non-envelope body with an error status still reports that status as a failed response
-        let envelope: ApiResponseEnvelope = match serde_json::from_slice(&response.body) {
-            Ok(envelope) => envelope,
-            Err(_) if !response.status.is_success() => ApiResponseEnvelope::default(),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to decode API response JSON with HTTP {}", response.status));
-            },
-        };
-
-        if !envelope.success {
-            return Err(ApiResponseError::from_envelope(envelope, response.status).into());
-        }
-
-        // Missing data decodes as null so `()` and `Option<_>` accept data-less success responses
-        serde_json::from_value(envelope.data.unwrap_or(serde_json::Value::Null))
-            .context("failed to decode API response data")
+        self.send_request(request_builder, max_response_body_bytes)?
+            .await?
+            .into_data()
     }
 
     pub fn with_default_headers(base_url: &str, default_headers: HeaderMap) -> anyhow::Result<Self> {
@@ -255,6 +268,27 @@ pub struct RawApiResponse {
 }
 
 impl RawApiResponse {
+    fn into_data<T: DeserializeOwned>(self) -> anyhow::Result<T> {
+        // A non-envelope body with an error status still reports that status as a failed response
+        let envelope: ApiResponseEnvelope = match serde_json::from_slice(&self.body) {
+            Ok(envelope) => envelope,
+            Err(_) if !self.status.is_success() => ApiResponseEnvelope::default(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to decode API response JSON with HTTP {}", self.status));
+            },
+        };
+
+        if !envelope.success {
+            return Err(ApiResponseError::from_envelope(envelope, self.status).into());
+        }
+
+        drop(self);
+
+        // Missing data decodes as null so `()` and `Option<_>` accept data-less success responses
+        serde_json::from_value(envelope.data.unwrap_or_default()).context("failed to decode API response data")
+    }
+
     /// Returns the response when its HTTP status is a success; otherwise an [`ApiResponseError`] read from the
     /// body's envelope (only `status` is set when the body is not one).
     pub fn error_for_status(self) -> anyhow::Result<Self> {
@@ -267,52 +301,16 @@ impl RawApiResponse {
     }
 }
 
-// Functions
-async fn read_response_body(
-    mut response: Response,
-    method: &Method,
-    url: &Url,
-    max_response_body_bytes: usize,
-) -> anyhow::Result<Vec<u8>> {
-    let initial_capacity = match response.content_length() {
-        Some(content_length) => {
-            ensure!(
-                content_length <= max_response_body_bytes as u64,
-                "API response Content-Length {content_length} exceeds maximum of {max_response_body_bytes} bytes for {method} {url}"
-            );
-
-            usize::try_from(content_length).context("API response Content-Length does not fit in usize")?
-        },
-        None => 0,
-    };
-
-    let mut body = Vec::with_capacity(initial_capacity);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .with_context(|| format!("failed to read API response body for {method} {url}"))?
-    {
-        let remaining_capacity = max_response_body_bytes - body.len();
-        ensure!(
-            chunk.len() <= remaining_capacity,
-            "API response body exceeds maximum of {max_response_body_bytes} bytes for {method} {url}"
-        );
-
-        body.extend_from_slice(&chunk);
-    }
-
-    Ok(body)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
+    use std::io::Write;
+
+    use tokio::{
         io::{
-            Read,
-            Write,
+            AsyncReadExt,
+            AsyncWriteExt,
         },
         net::TcpListener,
-        thread,
     };
 
     use super::*;
@@ -332,18 +330,45 @@ mod tests {
         response
     }
 
-    fn serve_once(response: Vec<u8>) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    async fn serve_once<T>(
+        response: Vec<u8>,
+        request: impl AsyncFnOnce(&ApiClient) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            let bytes_read = stream.read(&mut request).unwrap();
-            assert!(bytes_read > 0);
-            stream.write_all(&response).unwrap();
-        });
+        let client = ApiClient::new(&format!("http://{address}/")).unwrap();
+        let request = request(&client);
+        tokio::pin!(request);
 
-        (format!("http://{address}/"), handle)
+        let receive = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            stream
+        };
+        let mut stream = tokio::select! {
+            stream = receive => stream,
+            result = &mut request => panic!("client finished before the test server received a request: {:?}", result.err()),
+        };
+
+        let respond = async move { stream.write_all(&response).await.unwrap() };
+        let ((), result) = tokio::join!(respond, request);
+        result
+    }
+
+    async fn get_response<T: DeserializeOwned>(response: Vec<u8>) -> anyhow::Result<T> {
+        serve_once(response, async |client| client.get("").await).await
+    }
+
+    async fn get_raw_response(response: Vec<u8>, limit: Option<usize>) -> anyhow::Result<RawApiResponse> {
+        serve_once(response, async |client| {
+            let request = client.build_request(Method::GET, "")?;
+            match limit {
+                Some(limit) => client.request_raw_with_max_response_body_bytes(request, limit).await,
+                None => client.request_raw(request).await,
+            }
+        })
+        .await
     }
 
     #[test]
@@ -362,13 +387,9 @@ mod tests {
         let body = br#"{"success":false}"#;
         let response = http_response("302 Found", &[("Location", "http://127.0.0.1:9/redirected")], body);
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-
-        let error = client.get::<serde_json::Value>("").await.unwrap_err();
+        let error = get_response::<serde_json::Value>(response).await.unwrap_err();
 
         assert_eq!(api_response_error(&error).status, StatusCode::FOUND);
-        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -376,33 +397,17 @@ mod tests {
         let body = br#"{"data":42,"success":true}"#;
         let response = http_response("400 Bad Request", &[], body);
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-
-        assert_eq!(client.get::<u8>("").await.unwrap(), 42);
-        server.join().unwrap();
+        assert_eq!(get_response::<u8>(response).await.unwrap(), 42);
     }
 
     #[tokio::test]
     async fn accepts_data_less_success_only_for_unit_or_option() {
         let success_response = || http_response("200 OK", &[], br#"{"success":true}"#);
 
-        let (base_url, server) = serve_once(success_response());
-        ApiClient::new(&base_url).unwrap().get::<()>("").await.unwrap();
-        server.join().unwrap();
-
-        let (base_url, server) = serve_once(success_response());
-        assert_eq!(
-            ApiClient::new(&base_url).unwrap().get::<Option<u8>>("").await.unwrap(),
-            None
-        );
-
-        server.join().unwrap();
-
-        let (base_url, server) = serve_once(success_response());
-        let error = ApiClient::new(&base_url).unwrap().get::<u8>("").await.unwrap_err();
+        get_response::<()>(success_response()).await.unwrap();
+        assert_eq!(get_response::<Option<u8>>(success_response()).await.unwrap(), None);
+        let error = get_response::<u8>(success_response()).await.unwrap_err();
         assert!(error.downcast_ref::<ApiResponseError>().is_none());
-        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -410,10 +415,7 @@ mod tests {
         let body = br#"{"errorCode":"notFound","errorData":{"field":"name"},"message":"missing","requestId":"abc","success":false}"#;
         let response = http_response("404 Not Found", &[], body);
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-
-        let error = client.get::<u8>("").await.unwrap_err();
+        let error = get_response::<u8>(response).await.unwrap_err();
         let api_response_error = api_response_error(&error);
 
         assert_eq!(api_response_error.status, StatusCode::NOT_FOUND);
@@ -427,38 +429,29 @@ mod tests {
         assert_eq!(api_response_error.request_id.as_deref(), Some("abc"));
         assert!(ApiResponseError::has_error_code(&error, "notFound"));
         assert!(ApiResponseError::is_client_error(&error));
-        server.join().unwrap();
     }
 
     #[tokio::test]
     async fn returns_non_envelope_error_status_as_api_response_error() {
         let response = http_response("502 Bad Gateway", &[], b"<html>bad gateway</html>");
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-
-        let error = client.get::<u8>("").await.unwrap_err();
+        let error = get_response::<u8>(response).await.unwrap_err();
         let api_response_error = api_response_error(&error);
 
         assert_eq!(api_response_error.status, StatusCode::BAD_GATEWAY);
         assert!(api_response_error.error_code.is_none());
         assert!(!ApiResponseError::is_client_error(&error));
-        server.join().unwrap();
     }
 
     #[tokio::test]
     async fn returns_decode_error_for_non_envelope_success_status() {
         let response = http_response("200 OK", &[], b"not json");
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-
-        let error = client.get::<u8>("").await.unwrap_err();
+        let error = get_response::<u8>(response).await.unwrap_err();
 
         assert!(error.downcast_ref::<ApiResponseError>().is_none());
         assert!(!ApiResponseError::is_client_error(&error));
         assert!(error.to_string().contains("failed to decode API response JSON"));
-        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -466,17 +459,11 @@ mod tests {
         let body = b"artifact";
         let response = http_response("206 Partial Content", &[("X-Artifact-Version", "7")], body);
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-        let response = client
-            .request_raw(client.build_request(Method::GET, "").unwrap())
-            .await
-            .unwrap();
+        let response = get_raw_response(response, None).await.unwrap();
 
         assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.headers.get("x-artifact-version").unwrap(), "7");
         assert_eq!(response.body, body);
-        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -484,10 +471,7 @@ mod tests {
         let body = br#"{"errorCode":"notFound","message":"missing","success":false}"#;
         let response = http_response("404 Not Found", &[], body);
 
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-        let error = client
-            .request_raw(client.build_request(Method::GET, "").unwrap())
+        let error = get_raw_response(response, None)
             .await
             .unwrap()
             .error_for_status()
@@ -495,7 +479,6 @@ mod tests {
 
         assert_eq!(api_response_error(&error).status, StatusCode::NOT_FOUND);
         assert!(ApiResponseError::has_error_code(&error, "notFound"));
-        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -503,18 +486,11 @@ mod tests {
         const MAX_RESPONSE_BODY_BYTES: usize = 16;
 
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n".to_vec();
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-        let error = client
-            .request_raw_with_max_response_body_bytes(
-                client.build_request(Method::GET, "").unwrap(),
-                MAX_RESPONSE_BODY_BYTES,
-            )
+        let error = get_raw_response(response, Some(MAX_RESPONSE_BODY_BYTES))
             .await
             .expect_err("oversized Content-Length was accepted");
 
         assert!(error.to_string().contains("Content-Length"));
-        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -526,17 +502,10 @@ mod tests {
         write!(response, "{:X}\r\n", oversized_body.len()).unwrap();
         response.extend_from_slice(&oversized_body);
         response.extend_from_slice(b"\r\n0\r\n\r\n");
-        let (base_url, server) = serve_once(response);
-        let client = ApiClient::new(&base_url).unwrap();
-        let error = client
-            .request_raw_with_max_response_body_bytes(
-                client.build_request(Method::GET, "").unwrap(),
-                MAX_RESPONSE_BODY_BYTES,
-            )
+        let error = get_raw_response(response, Some(MAX_RESPONSE_BODY_BYTES))
             .await
             .expect_err("oversized response was accepted");
 
         assert!(error.to_string().contains("exceeds maximum"));
-        server.join().unwrap();
     }
 }
