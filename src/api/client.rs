@@ -34,6 +34,8 @@ const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Structs
+/// Resolves request paths with [`Url::join`]. For typed responses, a decoded envelope's
+/// `success` flag takes precedence over the HTTP status, and missing `data` decodes as JSON `null`.
 #[derive(Debug)]
 pub struct ApiClient {
     base_url: Url,
@@ -41,8 +43,6 @@ pub struct ApiClient {
 }
 
 impl ApiClient {
-    /// Creates a client for an API origin (e.g. `http://127.0.0.1:8080`); request paths are absolute, such as
-    /// `/api/services/...`.
     pub fn new(base_url: &str) -> anyhow::Result<Self> {
         Self::with_default_headers(base_url, HeaderMap::new())
     }
@@ -125,10 +125,6 @@ impl ApiClient {
         self.request_json(Method::POST, path, data).await
     }
 
-    /// Sends the request and returns the response envelope `data`.
-    ///
-    /// A failed envelope, or a non-success HTTP status whose body is not an envelope, returns an
-    /// [`ApiResponseError`] that callers can reach with `anyhow::Error::downcast_ref`.
     pub async fn request<T: DeserializeOwned>(&self, request_builder: RequestBuilder) -> anyhow::Result<T> {
         self.send_request(request_builder, DEFAULT_MAX_RESPONSE_BODY_BYTES)?
             .await?
@@ -176,8 +172,6 @@ impl ApiClient {
     }
 }
 
-/// The API envelope: `{ success: true, data? }` or
-/// `{ success: false, errorCode, errorData?, message, requestId? }`.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiResponseEnvelope {
@@ -189,20 +183,19 @@ struct ApiResponseEnvelope {
     success: bool,
 }
 
-/// A failed API response, either a `success: false` envelope or a non-success HTTP status whose body is not an
-/// envelope (e.g. a proxy error page), in which case every field except `status` is `None`.
+/// Downcast an [`anyhow::Error`] to this type for a failed envelope. A non-success HTTP
+/// response with an undecodable envelope carries only `status`.
 #[derive(Debug)]
 pub struct ApiResponseError {
-    /// Error code to branch on, e.g. `notFound`.
     pub error_code: Option<String>,
 
-    /// Structured details of the error, e.g. the issues of `validationFailed`.
+    /// The shape depends on `error_code`, e.g. field issues for `validationFailed`.
     pub error_data: Option<serde_json::Value>,
 
-    /// Message localized by the server from the request's `accept-language`; for logs and display only.
+    /// Localized by the server using `Accept-Language`. Use `error_code` for programmatic decisions.
     pub message: Option<String>,
 
-    /// Server-side request ID for correlating logs.
+    /// Correlates the response with the server's request logs.
     pub request_id: Option<String>,
     pub status: StatusCode,
 }
@@ -242,7 +235,6 @@ impl ApiResponseError {
 
     // Public methods
 
-    /// Returns whether `error` is a failed API response with the given error code.
     #[must_use]
     pub fn has_error_code(error: &anyhow::Error, error_code: &str) -> bool {
         error
@@ -250,8 +242,6 @@ impl ApiResponseError {
             .is_some_and(|error| error.error_code.as_deref() == Some(error_code))
     }
 
-    /// Returns whether `error` is a failed API response with a 4xx status, meaning the server rejected the
-    /// request rather than failing transiently.
     #[must_use]
     pub fn is_client_error(error: &anyhow::Error) -> bool {
         error
@@ -269,7 +259,6 @@ pub struct RawApiResponse {
 
 impl RawApiResponse {
     fn into_data<T: DeserializeOwned>(self) -> anyhow::Result<T> {
-        // A non-envelope body with an error status still reports that status as a failed response
         let envelope: ApiResponseEnvelope = match serde_json::from_slice(&self.body) {
             Ok(envelope) => envelope,
             Err(_) if !self.status.is_success() => ApiResponseEnvelope::default(),
@@ -285,12 +274,10 @@ impl RawApiResponse {
 
         drop(self);
 
-        // Missing data decodes as null so `()` and `Option<_>` accept data-less success responses
         serde_json::from_value(envelope.data.unwrap_or_default()).context("failed to decode API response data")
     }
 
-    /// Returns the response when its HTTP status is a success; otherwise an [`ApiResponseError`] read from the
-    /// body's envelope (only `status` is set when the body is not one).
+    /// Uses the HTTP status alone to decide success, even for a body containing an API envelope.
     pub fn error_for_status(self) -> anyhow::Result<Self> {
         if self.status.is_success() {
             return Ok(self);
@@ -307,8 +294,10 @@ mod tests {
 
     use tokio::{
         io::{
+            AsyncBufReadExt,
             AsyncReadExt,
             AsyncWriteExt,
+            BufReader,
         },
         net::TcpListener,
     };
@@ -332,6 +321,8 @@ mod tests {
 
     async fn serve_once<T>(
         response: Vec<u8>,
+        method: &Method,
+        expected_json: Option<&[u8]>,
         request: impl AsyncFnOnce(&ApiClient) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -341,10 +332,32 @@ mod tests {
         tokio::pin!(request);
 
         let receive = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = [0; 4096];
-            assert!(stream.read(&mut buffer).await.unwrap() > 0);
-            stream
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let mut request_line = headers.lines().next().unwrap().split_whitespace();
+            assert_eq!(request_line.next(), Some(method.as_str()));
+            assert_eq!(request_line.next(), Some("/"));
+            let header = |name: &str| {
+                headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim())
+            };
+            let content_type =
+                header("content-type").map(|value| value.split(';').next().unwrap().trim().to_ascii_lowercase());
+            assert_eq!(content_type.as_deref(), expected_json.map(|_| "application/json"));
+            let expected_body = expected_json.unwrap_or_default();
+            let length = header("content-length").map_or(0, |value| value.parse::<usize>().unwrap());
+            assert_eq!(length, expected_body.len());
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, expected_body);
+            reader.into_inner()
         };
         let mut stream = tokio::select! {
             stream = receive => stream,
@@ -357,11 +370,11 @@ mod tests {
     }
 
     async fn get_response<T: DeserializeOwned>(response: Vec<u8>) -> anyhow::Result<T> {
-        serve_once(response, async |client| client.get("").await).await
+        serve_once(response, &Method::GET, None, async |client| client.get("").await).await
     }
 
     async fn get_raw_response(response: Vec<u8>, limit: Option<usize>) -> anyhow::Result<RawApiResponse> {
-        serve_once(response, async |client| {
+        serve_once(response, &Method::GET, None, async |client| {
             let request = client.build_request(Method::GET, "")?;
             match limit {
                 Some(limit) => client.request_raw_with_max_response_body_bytes(request, limit).await,
@@ -372,14 +385,41 @@ mod tests {
     }
 
     #[test]
-    fn accepts_http_and_https_base_urls() {
-        ApiClient::new("http://example.test").unwrap();
-        ApiClient::new("https://example.test").unwrap();
+    fn resolves_request_paths_against_http_and_https_base_urls() {
+        for scheme in ["http", "https"] {
+            let client = ApiClient::new(&format!("{scheme}://example.test/api/")).unwrap();
+            let request = client.build_request(Method::GET, "items").unwrap().build().unwrap();
+            assert_eq!(request.url().as_str(), format!("{scheme}://example.test/api/items"));
+        }
     }
 
     #[test]
     fn rejects_non_http_base_url() {
-        assert!(ApiClient::new("ftp://example.test").is_err());
+        for (url, expected) in [
+            ("ftp://example.test", "API base URL must use HTTP or HTTPS"),
+            ("", "invalid API base URL"),
+        ] {
+            assert_eq!(ApiClient::new(url).unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_and_patch_send_optional_json() {
+        for method in [Method::POST, Method::PATCH] {
+            for (data, body) in [(None, None), (Some(&"device"), Some(br#""device""#.as_slice()))] {
+                let response = http_response("200 OK", &[], br#"{"data":7,"success":true}"#);
+                let value: u8 = serve_once(response, &method, body, async |client| {
+                    if method == Method::POST {
+                        client.post("", data).await
+                    } else {
+                        client.patch("", data).await
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(value, 7);
+            }
+        }
     }
 
     #[tokio::test]
@@ -401,13 +441,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_data_less_success_only_for_unit_or_option() {
+    async fn decodes_missing_response_data_as_null() {
         let success_response = || http_response("200 OK", &[], br#"{"success":true}"#);
 
         get_response::<()>(success_response()).await.unwrap();
         assert_eq!(get_response::<Option<u8>>(success_response()).await.unwrap(), None);
         let error = get_response::<u8>(success_response()).await.unwrap_err();
-        assert!(error.downcast_ref::<ApiResponseError>().is_none());
+        assert_eq!(error.to_string(), "failed to decode API response data");
+        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_data());
     }
 
     #[tokio::test]
@@ -427,6 +468,10 @@ mod tests {
 
         assert_eq!(api_response_error.message.as_deref(), Some("missing"));
         assert_eq!(api_response_error.request_id.as_deref(), Some("abc"));
+        assert_eq!(
+            error.to_string(),
+            "API request failed with HTTP 404 Not Found (notFound): missing [request ID: abc]"
+        );
         assert!(ApiResponseError::has_error_code(&error, "notFound"));
         assert!(ApiResponseError::is_client_error(&error));
     }
@@ -440,6 +485,7 @@ mod tests {
 
         assert_eq!(api_response_error.status, StatusCode::BAD_GATEWAY);
         assert!(api_response_error.error_code.is_none());
+        assert_eq!(error.to_string(), "API request failed with HTTP 502 Bad Gateway");
         assert!(!ApiResponseError::is_client_error(&error));
     }
 
@@ -449,9 +495,9 @@ mod tests {
 
         let error = get_response::<u8>(response).await.unwrap_err();
 
-        assert!(error.downcast_ref::<ApiResponseError>().is_none());
+        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_syntax());
         assert!(!ApiResponseError::is_client_error(&error));
-        assert!(error.to_string().contains("failed to decode API response JSON"));
+        assert_eq!(error.to_string(), "failed to decode API response JSON with HTTP 200 OK");
     }
 
     #[tokio::test]
@@ -459,7 +505,11 @@ mod tests {
         let body = b"artifact";
         let response = http_response("206 Partial Content", &[("X-Artifact-Version", "7")], body);
 
-        let response = get_raw_response(response, None).await.unwrap();
+        let response = get_raw_response(response, None)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
 
         assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.headers.get("x-artifact-version").unwrap(), "7");
@@ -482,30 +532,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_oversized_content_length() {
-        const MAX_RESPONSE_BODY_BYTES: usize = 16;
-
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n".to_vec();
-        let error = get_raw_response(response, Some(MAX_RESPONSE_BODY_BYTES))
-            .await
-            .expect_err("oversized Content-Length was accepted");
-
-        assert!(error.to_string().contains("Content-Length"));
+    async fn rejects_oversized_responses() {
+        for (response, expected) in [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n".as_slice(),
+                "API response Content-Length 17 exceeds maximum of 16 bytes for GET ",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n9\r\n123456789\r\n0\r\n\r\n",
+                "API response body exceeds maximum of 16 bytes for GET ",
+            ),
+        ] {
+            let error = get_raw_response(response.to_vec(), Some(16)).await.unwrap_err();
+            assert!(error.to_string().starts_with(expected), "{error}");
+        }
     }
 
     #[tokio::test]
-    async fn rejects_oversized_chunked_response() {
-        const MAX_RESPONSE_BODY_BYTES: usize = 16;
+    async fn accepts_response_bodies_at_the_limit() {
+        for body in [b"".as_slice(), b"x"] {
+            let response = get_raw_response(http_response("200 OK", &[], body), Some(body.len()))
+                .await
+                .unwrap();
+            assert_eq!(response.body, body);
+        }
+    }
 
-        let oversized_body = vec![b'a'; MAX_RESPONSE_BODY_BYTES + 1];
-        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
-        write!(response, "{:X}\r\n", oversized_body.len()).unwrap();
-        response.extend_from_slice(&oversized_body);
-        response.extend_from_slice(b"\r\n0\r\n\r\n");
-        let error = get_raw_response(response, Some(MAX_RESPONSE_BODY_BYTES))
-            .await
-            .expect_err("oversized response was accepted");
-
-        assert!(error.to_string().contains("exceeds maximum"));
+    #[tokio::test]
+    async fn rejects_a_truncated_response_body() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx".to_vec();
+        let error = get_raw_response(response, None).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("failed to read API response body for GET ")
+        );
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_decode());
     }
 }
