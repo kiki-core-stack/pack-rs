@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.99"
 
 description = ""
-# documentation = "https://docs.rs/crate-name"
 # homepage = ""
 license = "MIT"
 readme = "./README.md"
@@ -210,7 +209,6 @@ full = []
 # [target.'aarch64-apple-ios'.dependencies]
 # [target.'aarch64-linux-android'.dependencies]
 # [target.'wasm32-unknown-unknown'.dependencies]
-# [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 # [target.'cfg(all(target_vendor = "apple", target_arch = "aarch64"))'.dependencies]
 
 # =============================================================================
@@ -259,7 +257,6 @@ full = []
 # [target.'aarch64-apple-ios'.build-dependencies]
 # [target.'aarch64-linux-android'.build-dependencies]
 # [target.'wasm32-unknown-unknown'.build-dependencies]
-# [target.'cfg(all(target_os = "linux", target_env = "musl"))'.build-dependencies]
 # [target.'cfg(all(target_vendor = "apple", target_arch = "aarch64"))'.build-dependencies]
 
 # =============================================================================
@@ -308,7 +305,6 @@ full = []
 # [target.'aarch64-apple-ios'.dev-dependencies]
 # [target.'aarch64-linux-android'.dev-dependencies]
 # [target.'wasm32-unknown-unknown'.dev-dependencies]
-# [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dev-dependencies]
 # [target.'cfg(all(target_vendor = "apple", target_arch = "aarch64"))'.dev-dependencies]
 
 # =============================================================================
@@ -355,12 +351,6 @@ full = []
 debug = "line-tables-only"
 strip = "none"
 
-# [profile.dev]
-# opt-level = 0
-# debug = true
-# incremental = true
-# overflow-checks = true
-
 [profile.release]
 codegen-units = 1
 debug = false
@@ -381,14 +371,6 @@ strip = "symbols"
 # [profile.release-small]
 # inherits = "release"
 # opt-level = "z"
-# lto = true
-# codegen-units = 1
-# panic = "abort"
-# strip = "symbols"
-
-# [profile.test]
-# opt-level = 0
-# debug = true
 
 # =============================================================================
 # Dependency overrides
