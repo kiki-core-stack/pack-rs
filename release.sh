@@ -12,8 +12,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
     exit 1
 fi
 
-cargo format
-cargo lint
+./lint.sh
 cargo t --all-features
 cargo b --all-features
 
