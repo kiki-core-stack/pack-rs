@@ -150,11 +150,11 @@ redis = [
 
 [dependencies]
 anyhow = "1.0.105"
-redis = { version = "1.8.3", features = ["tokio-comp"], optional = true }
+redis = { version = "1.8.4", features = ["tokio-comp"], optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["brotli", "gzip", "http2", "json", "rustls", "zstd"] }
 rmp-serde = { version = "1.3.1", optional = true }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # -----------------------------------------------------------------------------
 # OS / family-specific dependencies
