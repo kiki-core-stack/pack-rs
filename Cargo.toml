@@ -274,7 +274,7 @@ serde_json = "1.0.157"
 
 # Test/example/bench-only dependencies.
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 # -----------------------------------------------------------------------------
 # Target-specific development dependencies
