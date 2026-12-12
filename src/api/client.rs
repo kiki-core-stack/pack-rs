@@ -15,6 +15,7 @@ use anyhow::{
 };
 use reqwest::{
     Client,
+    ClientBuilder,
     Method,
     RequestBuilder,
     StatusCode,
@@ -113,6 +114,24 @@ impl ApiClient {
         Ok(self.client.request(method, self.base_url.join(path)?))
     }
 
+    /// Lets the caller configure what this client does not own, such as TLS. The redirect
+    /// policy, pool idle timeout and total request timeout set on `client_builder` are overridden.
+    pub fn from_client_builder(base_url: &str, client_builder: ClientBuilder) -> anyhow::Result<Self> {
+        let base_url = Url::parse(base_url).context("invalid API base URL")?;
+        ensure!(
+            matches!(base_url.scheme(), "http" | "https"),
+            "API base URL must use HTTP or HTTPS"
+        );
+
+        let client = client_builder
+            .pool_idle_timeout(CONNECTION_POOL_IDLE_TIMEOUT)
+            .redirect(Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()?;
+
+        Ok(Self { base_url, client })
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         self.request_json::<(), T>(Method::GET, path, None).await
     }
@@ -155,20 +174,7 @@ impl ApiClient {
     }
 
     pub fn with_default_headers(base_url: &str, default_headers: HeaderMap) -> anyhow::Result<Self> {
-        let base_url = Url::parse(base_url).context("invalid API base URL")?;
-        ensure!(
-            matches!(base_url.scheme(), "http" | "https"),
-            "API base URL must use HTTP or HTTPS"
-        );
-
-        let client = Client::builder()
-            .default_headers(default_headers)
-            .pool_idle_timeout(CONNECTION_POOL_IDLE_TIMEOUT)
-            .redirect(Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
-
-        Ok(Self { base_url, client })
+        Self::from_client_builder(base_url, Client::builder().default_headers(default_headers))
     }
 }
 
