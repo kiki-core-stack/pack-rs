@@ -21,5 +21,7 @@ new_version="$(scripts/kit/run.sh -p "require('./package.json').version")"
 cargo set-version "${new_version}"
 git checkout -- ./CHANGELOG.md ./package.json
 git add ./Cargo.toml
+# Verified before the release commit and tag are pushed, so a rejected crate leaves no orphan tag.
+cargo publish --dry-run --allow-dirty
 scripts/kit/run.sh x --bun changelogen@latest --hideAuthorEmail --push --release
 cargo publish
