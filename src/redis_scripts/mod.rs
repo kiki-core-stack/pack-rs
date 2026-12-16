@@ -11,6 +11,6 @@ pub static COMPARE_AND_DELETE: LazyLock<Script> = LazyLock::new(|| Script::new(i
 
 pub static COMPARE_AND_EXPIRE: LazyLock<Script> = LazyLock::new(|| Script::new(include_str!("compare_and_expire.lua")));
 
-/// An absent key can be claimed by the caller.
+/// Also claims an absent key: sets it to `ARGV[1]` with the TTL and returns 1.
 pub static COMPARE_AND_EXPIRE_OR_CLAIM: LazyLock<Script> =
     LazyLock::new(|| Script::new(include_str!("compare_and_expire_or_claim.lua")));

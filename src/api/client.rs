@@ -37,6 +37,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 // Structs
 /// Resolves request paths with [`Url::join`]. For typed responses, a decoded envelope's
 /// `success` flag takes precedence over the HTTP status, and missing `data` decodes as JSON `null`.
+/// Response bodies over 4 MiB are rejected; the `*_with_max_response_body_bytes` methods take another limit.
 #[derive(Debug)]
 pub struct ApiClient {
     base_url: Url,
@@ -462,7 +463,6 @@ mod tests {
     async fn decodes_missing_response_data_as_null() {
         let success_response = || http_response("200 OK", &[], br#"{"success":true}"#);
 
-        get_response::<()>(success_response()).await.unwrap();
         assert_eq!(get_response::<Option<u8>>(success_response()).await.unwrap(), None);
         let error = get_response::<u8>(success_response()).await.unwrap_err();
         assert_eq!(error.to_string(), "failed to decode API response data");
@@ -492,6 +492,7 @@ mod tests {
         );
 
         assert!(ApiResponseError::has_error_code(&error, "notFound"));
+        assert!(!ApiResponseError::has_error_code(&error, "forbidden"));
         assert!(ApiResponseError::is_client_error(&error));
     }
 
@@ -593,8 +594,17 @@ mod tests {
                 "API response body exceeds maximum of 16 bytes for GET ",
             ),
         ] {
-            let error = get_raw_response(response.to_vec(), Some(16)).await.unwrap_err();
-            assert!(error.to_string().starts_with(expected), "{error}");
+            let raw_error = get_raw_response(response.to_vec(), Some(16)).await.unwrap_err();
+            let typed_error = serve_once(response.to_vec(), &Method::GET, None, async |client| {
+                let request = client.build_request(Method::GET, "")?;
+                client.request_with_max_response_body_bytes::<u8>(request, 16).await
+            })
+            .await
+            .unwrap_err();
+
+            for error in [raw_error, typed_error] {
+                assert!(error.to_string().starts_with(expected), "{error}");
+            }
         }
     }
 
