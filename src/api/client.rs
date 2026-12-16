@@ -296,7 +296,10 @@ impl RawApiResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{
+        io::Write,
+        net::SocketAddr,
+    };
 
     use tokio::{
         io::{
@@ -311,6 +314,11 @@ mod tests {
 
     fn api_response_error(error: &anyhow::Error) -> &ApiResponseError {
         error.downcast_ref::<ApiResponseError>().unwrap()
+    }
+
+    // Pins proxy settings so HTTP_PROXY in the environment cannot divert loopback requests.
+    fn local_client(address: SocketAddr) -> ApiClient {
+        ApiClient::from_client_builder(&format!("http://{address}/"), Client::builder().no_proxy()).unwrap()
     }
 
     fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -332,7 +340,7 @@ mod tests {
     ) -> anyhow::Result<T> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let client = ApiClient::new(&format!("http://{address}/")).unwrap();
+        let client = local_client(address);
         let request = request(&client);
         tokio::pin!(request);
 
@@ -529,17 +537,48 @@ mod tests {
 
     #[tokio::test]
     async fn raw_response_error_for_status_reads_failed_envelope() {
-        let body = br#"{"errorCode":"notFound","message":"missing","success":false}"#;
-        let response = http_response("404 Not Found", &[], body);
+        for (status, body, expected_status, expected_error_code) in [
+            (
+                "404 Not Found",
+                br#"{"errorCode":"notFound","message":"missing","success":false}"#.as_slice(),
+                StatusCode::NOT_FOUND,
+                Some("notFound"),
+            ),
+            (
+                "502 Bad Gateway",
+                b"<html>bad gateway</html>",
+                StatusCode::BAD_GATEWAY,
+                None,
+            ),
+        ] {
+            let error = get_raw_response(http_response(status, &[], body), None)
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap_err();
 
-        let error = get_raw_response(response, None)
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap_err();
+            let api_response_error = api_response_error(&error);
+            assert_eq!(api_response_error.status, expected_status);
+            assert_eq!(api_response_error.error_code.as_deref(), expected_error_code);
+        }
+    }
 
-        assert_eq!(api_response_error(&error).status, StatusCode::NOT_FOUND);
-        assert!(ApiResponseError::has_error_code(&error, "notFound"));
+    #[tokio::test]
+    async fn reports_a_connection_closed_before_the_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = local_client(address);
+
+        let close = async { drop(listener.accept().await.unwrap()) };
+        let ((), result) = tokio::join!(close, client.get::<u8>("items"));
+        let error = result.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("failed to send API request GET http://{address}/items")
+        );
+
+        assert!(error.downcast_ref::<reqwest::Error>().unwrap().is_request());
     }
 
     #[tokio::test]

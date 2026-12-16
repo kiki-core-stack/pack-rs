@@ -1,5 +1,3 @@
--- KEYS[1]: active connection key.
--- ARGV[1]: expected connection identity. ARGV[2]: TTL in seconds.
 local current = redis.call('GET', KEYS[1])
 if current == ARGV[1] then
     return redis.call('EXPIRE', KEYS[1], ARGV[2])
