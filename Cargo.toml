@@ -129,7 +129,7 @@ missing_crate_level_docs = "allow"
 [features]
 default = []
 
-# Enables every feature.
+# Enables every feature except opt-in diagnostics (e.g. `tracing`) and mutually exclusive backends.
 full = []
 
 # Example:
