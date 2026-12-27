@@ -84,9 +84,9 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.to_string(), "failed to decode redis msgpack value");
-        assert!(matches!(
+        std::assert_matches!(
             error.downcast_ref::<rmp_serde::decode::Error>(),
             Some(rmp_serde::decode::Error::InvalidDataRead(_))
-        ));
+        );
     }
 }
