@@ -3,6 +3,7 @@
 pub mod api;
 pub mod constants;
 pub mod enums;
+#[cfg(feature = "redis")]
 pub mod redis_keys;
 #[cfg(feature = "redis")]
 pub mod redis_scripts;
